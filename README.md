@@ -13,7 +13,7 @@
 - 🌍 **Smart Location Detection**: Automatically detects when you move (e.g., traveling) by monitoring your WiFi environment and updates prayer times immediately.
 - 🕒 **Precision Geolocation**: Uses WiFi Triangulation and IP Consensus to find your exact coordinates for maximum accuracy.
 - 🕒 **Coordinate-Based Timing**: Fetches daily prayer times using exact latitude and longitude for higher precision compared to simple city names.
-- 🎵 **Universal Provider Control**: Automatically pauses **any standalone media player** (VLC, MPV, Spotify, Music.app, VOX, Rhythmbox, Clementine, Amberol, Strawberry, Elisa, etc.) via MPRIS (Linux) or AppleScript (macOS), plus web music providers (Spotify Web, YouTube Music, SoundCloud, Deezer, Tidal, Apple Music, Anghami).
+- 🎵 **Universal Provider Control**: Automatically pauses or silences **any standalone media player** (VLC, mpv Media Player, Spotify, Music.app, VOX, Rhythmbox, Clementine, Amberol, Strawberry, Elisa, mplayer, ffplay, cmus, DeaDBeeF, etc.) via MPRIS (Linux), `mpv` IPC, PulseAudio/PipeWire (`pactl` fallback for non-MPRIS players), or AppleScript (macOS), plus web music providers (Spotify Web, YouTube Music, SoundCloud, Deezer, Tidal, Apple Music, Anghami).
 - 🎚️ **Per-Provider Salat Slot Toggle**: Easily toggle or allow specific providers (e.g., `salat-break --toggle-provider vlc`) so they can continue playing during Salat slots (useful for Adhan, Quran recitation, or lectures).
 - 🧠 **Smart Detection**: Recognizes browser content (YouTube, etc.) to avoid pausing tutorials while still sending notifications.
 - 🔔 **Desktop Alerts**: Sends native Linux/macOS notifications before the prayer starts.

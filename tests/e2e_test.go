@@ -68,6 +68,7 @@ func TestE2E_MediaPause(t *testing.T) {
 
 	// Clear logs
 	os.Remove("/tmp/salat-break-dbus.log")
+	os.Remove("/tmp/salat-break-pactl.log")
 	os.Remove("/tmp/salat-break-notifications.log")
 
 	cmd := exec.Command(binaryPath, "--test-pause", "--notification-clear-delay", "100")
@@ -89,6 +90,10 @@ func TestE2E_MediaPause(t *testing.T) {
 	assert.Contains(t, string(dbusLog), "Pause signal sent to VLC")
 	assert.Contains(t, string(dbusLog), "Pause signal sent to Chromium PWA")
 	assert.NotContains(t, string(dbusLog), "Pause signal sent to Firefox")
+
+	// Verify PulseAudio/PipeWire log: non-MPRIS mpv Media Player is muted
+	pactlLog, _ := os.ReadFile("/tmp/salat-break-pactl.log")
+	assert.Contains(t, string(pactlLog), "set-sink-input-mute 42 1")
 
 	// Verify notification log
 	notifyLog, _ := os.ReadFile("/tmp/salat-break-notifications.log")

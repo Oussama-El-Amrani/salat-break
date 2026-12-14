@@ -15,6 +15,7 @@ type Controller struct {
 	cfgMu            sync.RWMutex
 	notifier         Notifier
 	playersToResume  []string
+	ipcPaused        map[string]string
 	allowedProviders []string
 	silenceCancel    context.CancelFunc
 }
@@ -22,6 +23,7 @@ type Controller struct {
 func NewController(notifier Notifier) *Controller {
 	return &Controller{
 		notifier:         notifier,
+		ipcPaused:        make(map[string]string),
 		allowedProviders: []string{},
 	}
 }
@@ -164,6 +166,12 @@ func (c *Controller) IsProviderAllowed(player string, metadata map[string]string
 
 	// Also add segment tokens from bus/virtual player names (e.g., browser name in Web-Spotify-Chrome)
 	trimmed := strings.ToLower(strings.TrimSpace(player))
+	if strings.HasPrefix(trimmed, "pulse:") {
+		parts := strings.SplitN(trimmed, ":", 3)
+		if len(parts) == 3 {
+			trimmed = parts[2]
+		}
+	}
 	trimmed = strings.TrimPrefix(trimmed, "org.mpris.mediaplayer2.")
 	if idx := strings.Index(trimmed, ".instance"); idx != -1 {
 		trimmed = trimmed[:idx]

@@ -7,32 +7,51 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"os"
 	"os/exec"
 	"strings"
 	"time"
 )
 
 func (c *Controller) GetAllPlayers() []string {
+	var players []string
+	mprisProviders := make(map[string]bool)
+
 	cmd := exec.Command("dbus-send", "--session", "--dest=org.freedesktop.DBus", "--type=method_call", "--print-reply", "/org/freedesktop/DBus", "org.freedesktop.DBus.ListNames")
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		log.Printf("Error listing DBus names: %v", err)
-		return nil
-	}
-
-	var players []string
-	lines := strings.Split(string(output), "\n")
-	for _, line := range lines {
-		if strings.Contains(line, "org.mpris.MediaPlayer2.") {
-			parts := strings.Split(line, "\"")
-			if len(parts) >= 2 {
-				playerName := parts[1]
-				if strings.HasPrefix(playerName, "org.mpris.MediaPlayer2.") {
-					players = append(players, playerName)
+	} else {
+		lines := strings.Split(string(output), "\n")
+		for _, line := range lines {
+			if strings.Contains(line, "org.mpris.MediaPlayer2.") {
+				parts := strings.Split(line, "\"")
+				if len(parts) >= 2 {
+					playerName := parts[1]
+					if strings.HasPrefix(playerName, "org.mpris.MediaPlayer2.") {
+						players = append(players, playerName)
+						if norm := NormalizeProviderName(playerName); norm != "" {
+							mprisProviders[norm] = true
+						}
+					}
 				}
 			}
 		}
 	}
+
+	// Universal fallback: discover active PulseAudio / PipeWire audio streams for non-MPRIS players
+	// (e.g., mpv Media Player without mpv-mpris, mplayer, ffplay, cmus, mpg123, deadbeef, etc.).
+	for _, si := range getPulseSinkInputs() {
+		if isIgnoredPulseStream(si) {
+			continue
+		}
+		prov := si.providerName()
+		if prov == "" || mprisProviders[prov] {
+			continue
+		}
+		players = append(players, si.playerID())
+	}
+
 	return players
 }
 
@@ -52,6 +71,25 @@ func extractDBusDictValue(lines []string, keyLineIdx int) string {
 
 func (c *Controller) GetMetadata(player string) map[string]string {
 	metadata := make(map[string]string)
+
+	if sinkID, prov, ok := parsePulsePlayerID(player); ok {
+		metadata["provider"] = prov
+		if si, found := findPulseSinkInputByID(sinkID); found {
+			if si.MediaName != "" {
+				metadata["title"] = si.MediaName
+			} else if si.AppName != "" {
+				metadata["title"] = si.AppName
+			}
+			if si.PID != "" {
+				metadata["pid"] = si.PID
+			}
+			if si.AppName != "" {
+				metadata["app_name"] = si.AppName
+			}
+		}
+		return metadata
+	}
+
 	cmd := exec.Command("dbus-send", "--print-reply", "--session", "--dest="+player, "/org/mpris/MediaPlayer2", "org.freedesktop.DBus.Properties.Get", "string:org.mpris.MediaPlayer2.Player", "string:Metadata")
 	output, err := cmd.CombinedOutput()
 	if err != nil {
@@ -97,6 +135,17 @@ func (c *Controller) GetMetadata(player string) map[string]string {
 }
 
 func (c *Controller) GetPlaybackStatus(player string) string {
+	if sinkID, _, ok := parsePulsePlayerID(player); ok {
+		si, found := findPulseSinkInputByID(sinkID)
+		if !found {
+			return ""
+		}
+		if si.Corked || si.Muted {
+			return "Paused"
+		}
+		return "Playing"
+	}
+
 	cmd := exec.Command("dbus-send", "--print-reply", "--session", "--dest="+player, "/org/mpris/MediaPlayer2", "org.freedesktop.DBus.Properties.Get", "string:org.mpris.MediaPlayer2.Player", "string:PlaybackStatus")
 	output, err := cmd.CombinedOutput()
 	if err != nil {
@@ -115,16 +164,18 @@ func (c *Controller) GetPlaybackStatus(player string) string {
 	return ""
 }
 
-// StartRealtimeSilence launches a background DBus signal watcher (dbus-monitor)
-// that immediately pauses any non-allowed MPRIS media player the moment it starts
-// or resumes playing during an active Salat slot.
+// StartRealtimeSilence launches background watchers (dbus-monitor for MPRIS and
+// pactl subscribe for PulseAudio/PipeWire streams) that immediately pause or silence
+// any non-allowed media player the moment it starts or resumes playing during an active Salat slot.
 func (c *Controller) StartRealtimeSilence() {
 	c.mu.Lock()
 	if c.silenceCancel != nil {
 		c.mu.Unlock()
 		return
 	}
-	if _, err := exec.LookPath("dbus-monitor"); err != nil {
+	_, hasDBusMonitor := exec.LookPath("dbus-monitor")
+	_, hasPactl := exec.LookPath("pactl")
+	if hasDBusMonitor != nil && hasPactl != nil {
 		c.mu.Unlock()
 		return
 	}
@@ -135,7 +186,7 @@ func (c *Controller) StartRealtimeSilence() {
 
 	triggerCh := make(chan struct{}, 1)
 
-	// Worker goroutine: coalesces bursts of DBus signals and enforces silence immediately
+	// Worker goroutine: coalesces bursts of DBus/PulseAudio signals and enforces silence immediately
 	go func() {
 		for {
 			select {
@@ -154,35 +205,65 @@ func (c *Controller) StartRealtimeSilence() {
 		}
 	}()
 
-	// Signal monitor goroutine
-	go func() {
-		cmd := exec.CommandContext(
-			ctx,
-			"dbus-monitor",
-			"--session",
-			"type='signal',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',path='/org/mpris/MediaPlayer2'",
-			"type='signal',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0namespace='org.mpris.MediaPlayer2'",
-		)
-		stdout, err := cmd.StdoutPipe()
-		if err != nil {
-			return
-		}
-		if err := cmd.Start(); err != nil {
-			return
-		}
+	// MPRIS DBus signal monitor goroutine
+	if hasDBusMonitor == nil {
+		go func() {
+			cmd := exec.CommandContext(
+				ctx,
+				"dbus-monitor",
+				"--session",
+				"type='signal',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',path='/org/mpris/MediaPlayer2'",
+				"type='signal',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0namespace='org.mpris.MediaPlayer2'",
+			)
+			stdout, err := cmd.StdoutPipe()
+			if err != nil {
+				return
+			}
+			if err := cmd.Start(); err != nil {
+				return
+			}
 
-		scanner := bufio.NewScanner(stdout)
-		for scanner.Scan() {
-			line := scanner.Text()
-			if strings.Contains(line, "\"Playing\"") || strings.Contains(line, "org.mpris.MediaPlayer2.") {
-				select {
-				case triggerCh <- struct{}{}:
-				default:
+			scanner := bufio.NewScanner(stdout)
+			for scanner.Scan() {
+				line := scanner.Text()
+				if strings.Contains(line, "\"Playing\"") || strings.Contains(line, "org.mpris.MediaPlayer2.") {
+					select {
+					case triggerCh <- struct{}{}:
+					default:
+					}
 				}
 			}
-		}
-		_ = cmd.Wait()
-	}()
+			_ = cmd.Wait()
+		}()
+	}
+
+	// PulseAudio / PipeWire sink-input monitor goroutine (for mpv and other non-MPRIS players)
+	if hasPactl == nil {
+		go func() {
+			cmd := exec.CommandContext(ctx, "pactl", "subscribe")
+			cmd.Env = append(os.Environ(), "LC_ALL=C")
+			stdout, err := cmd.StdoutPipe()
+			if err != nil {
+				return
+			}
+			if err := cmd.Start(); err != nil {
+				return
+			}
+
+			scanner := bufio.NewScanner(stdout)
+			for scanner.Scan() {
+				line := scanner.Text()
+				if strings.Contains(line, "on sink-input") &&
+					(strings.Contains(line, "'new'") || strings.Contains(line, "'change'")) {
+					select {
+					case triggerCh <- struct{}{}:
+					default:
+					}
+				}
+			}
+			_ = cmd.Wait()
+		}()
+	}
 }
 
 // StopRealtimeSilence terminates the background DBus signal watcher when a Salat slot ends.
@@ -205,12 +286,49 @@ func (c *Controller) EnforceSilence() {
 	c.pauseAllPlayers(true)
 }
 
+func (c *Controller) pauseLinuxPlayer(player string, meta map[string]string) {
+	if sinkID, prov, ok := parsePulsePlayerID(player); ok {
+		if prov == "mpv" && meta != nil && meta["pid"] != "" {
+			if sock := findMPVIPCSocket(meta["pid"]); sock != "" {
+				if err := mpvPauseViaIPC(sock); err == nil {
+					if c.ipcPaused == nil {
+						c.ipcPaused = make(map[string]string)
+					}
+					c.ipcPaused[player] = sock
+					return
+				}
+			}
+		}
+		_ = mutePulseSinkInput(sinkID, true)
+		return
+	}
+
+	cmd := exec.Command("dbus-send", "--session", "--print-reply", "--dest="+player, "/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player.Pause")
+	_ = cmd.Run()
+}
+
+func (c *Controller) playLinuxPlayer(player string) {
+	if sinkID, _, ok := parsePulsePlayerID(player); ok {
+		if sock, hadIPC := c.ipcPaused[player]; hadIPC {
+			_ = mpvPlayViaIPC(sock)
+			delete(c.ipcPaused, player)
+			return
+		}
+		_ = mutePulseSinkInput(sinkID, false)
+		return
+	}
+
+	cmd := exec.Command("dbus-send", "--session", "--print-reply", "--dest="+player, "/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player.Play")
+	_ = cmd.Run()
+}
+
 func (c *Controller) pauseAllPlayers(accumulate bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
 	if !accumulate {
 		c.playersToResume = []string{}
+		c.ipcPaused = make(map[string]string)
 	}
 	players := c.GetAllPlayers()
 	if len(players) == 0 {
@@ -240,8 +358,7 @@ func (c *Controller) pauseAllPlayers(accumulate bool) {
 		if c.IsMusic(player, meta) {
 			if status == "Playing" {
 				log.Printf("Pausing media provider %s: %s - %s", player, artist, title)
-				cmd := exec.Command("dbus-send", "--session", "--print-reply", "--dest="+player, "/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player.Pause")
-				_ = cmd.Run()
+				c.pauseLinuxPlayer(player, meta)
 
 				if title != "" {
 					pausedTitles = append(pausedTitles, title)
@@ -290,17 +407,18 @@ func (c *Controller) PlayAllPlayers() {
 	}
 	for _, player := range c.playersToResume {
 		log.Printf("Resuming %s...", player)
-		cmd := exec.Command("dbus-send", "--session", "--print-reply", "--dest="+player, "/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player.Play")
-		_ = cmd.Run()
+		c.playLinuxPlayer(player)
 	}
 	c.playersToResume = []string{}
 }
 
 func (c *Controller) ForcePlayAllPlayers() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
 	players := c.GetAllPlayers()
 	for _, p := range players {
 		log.Printf("Test: Resuming player %s", p)
-		cmd := exec.Command("dbus-send", "--session", "--print-reply", "--dest="+p, "/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player.Play")
-		_ = cmd.Run()
+		c.playLinuxPlayer(p)
 	}
 }

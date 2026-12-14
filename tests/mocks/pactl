@@ -1,0 +1,26 @@
+#!/bin/bash
+
+# Mock pactl for CI / E2E testing (simulates non-MPRIS mpv Media Player)
+
+if [[ "$1" == "list" && "$2" == "sink-inputs" ]]; then
+cat <<'EOF'
+Sink Input #42
+	Driver: PipeWire
+	Corked: no
+	Mute: no
+	Properties:
+		application.name = "mpv Media Player"
+		application.process.binary = "mpv"
+		application.process.id = "99999"
+		media.name = "MPV Test Track.mp3"
+		media.role = "music"
+EOF
+    exit 0
+fi
+
+if [[ "$1" == "set-sink-input-mute" ]]; then
+    echo "[PACTL] set-sink-input-mute $2 $3" >> /tmp/salat-break-pactl.log
+    exit 0
+fi
+
+exit 0

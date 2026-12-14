@@ -13,17 +13,27 @@ type Config struct {
 	AllowedProviders []string `json:"allowed_providers"`
 }
 
-// NormalizeProviderName canonicalizes a user-supplied or MPRIS/OS provider identifier.
+// NormalizeProviderName canonicalizes a user-supplied or MPRIS/OS/PulseAudio provider identifier.
 // Examples:
 //   - "VLC" -> "vlc"
 //   - "org.mpris.MediaPlayer2.vlc.instance1234" -> "vlc"
 //   - "org.mpris.MediaPlayer2.io.bassi.Amberol" -> "amberol"
+//   - "pulse:42:mpv" -> "mpv"
+//   - "mpv Media Player" -> "mpv"
 //   - "Music.app" -> "music"
 //   - "youtube_music" -> "youtube-music"
 func NormalizeProviderName(name string) string {
 	s := strings.ToLower(strings.TrimSpace(name))
 	if s == "" {
 		return ""
+	}
+
+	// Handle PulseAudio/PipeWire sink-input virtual player identifiers: "pulse:<id>:<app>"
+	if strings.HasPrefix(s, "pulse:") {
+		parts := strings.SplitN(s, ":", 3)
+		if len(parts) == 3 {
+			s = strings.TrimSpace(parts[2])
+		}
 	}
 
 	s = strings.TrimPrefix(s, "org.mpris.mediaplayer2.")
@@ -33,6 +43,10 @@ func NormalizeProviderName(name string) string {
 	}
 
 	s = strings.TrimSuffix(s, ".app")
+	s = strings.TrimSuffix(s, " media player")
+	s = strings.TrimSuffix(s, " audio player")
+	s = strings.TrimSuffix(s, " music player")
+	s = strings.TrimSpace(s)
 
 	// Handle macOS virtual web player identifiers (e.g., "Web-Spotify-Chrome" or "Spotify-Web-Chrome")
 	if strings.HasPrefix(s, "spotify-web-") {
@@ -58,6 +72,7 @@ func NormalizeProviderName(name string) string {
 	}
 
 	s = strings.ReplaceAll(s, "_", "-")
+	s = strings.ReplaceAll(s, " ", "-")
 	return s
 }
 
